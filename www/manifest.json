@@ -1,0 +1,22 @@
+{
+  "name": "숨결 - 포근한 양 수면·코골이 트래커",
+  "short_name": "숨결",
+  "description": "포근한 양 캐릭터와 함께하는 저전력 수면 주기, 5분 단위 30초 코골이 선택 녹음, 25초 사전버퍼 무호흡 분석 및 배터리 추적 앱",
+  "start_url": "/",
+  "display": "fullscreen",
+  "display_override": [
+    "fullscreen",
+    "standalone"
+  ],
+  "orientation": "portrait",
+  "background_color": "#000000",
+  "theme_color": "#0B0F1A",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "sumgyeol-sheep-app",
+  "version": "6.0.0",
+  "description": "숨결 - 포근한 양 수면·코골이·무호흡 저전력 안드로이드 앱",
+  "private": true,
+  "scripts": {
+    "setup:android": "npx cap add android && node scripts/apply-native.js && npx cap sync android",
+    "sync:android": "node scripts/apply-native.js && npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/core": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

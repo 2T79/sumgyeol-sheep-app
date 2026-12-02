@@ -1,0 +1,13 @@
+{
+  "appId": "com.sumgyeol.sheep",
+  "appName": "숨결",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "backgroundColor": "#0B0F1A",
+    "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
