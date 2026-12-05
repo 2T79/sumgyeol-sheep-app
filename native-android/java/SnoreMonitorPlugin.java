@@ -332,8 +332,7 @@ public class SnoreMonitorPlugin extends Plugin {
         try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
-                sb.append(line).append('
-');
+                sb.append(line).append('\n');
             }
         }
         return sb.toString().trim();
@@ -403,7 +402,7 @@ public class SnoreMonitorPlugin extends Plugin {
                         }
                     }
                     long parsedCode = 0L;
-                    String[] parts = tagName.split("\.");
+                    String[] parts = tagName.split("\\.");
                     if (parts.length >= 3) {
                         try {
                             parsedCode = 100L + Long.parseLong(parts[2].replaceAll("[^0-9]", ""));
@@ -499,7 +498,13 @@ public class SnoreMonitorPlugin extends Plugin {
                     throw new Exception("다운로드 실패 (HTTP " + status + ")");
                 }
 
-                long totalLen = conn.getContentLengthLong();
+                long totalLen = -1L;
+                try {
+                    String cl = conn.getHeaderField("Content-Length");
+                    if (cl != null && !cl.trim().isEmpty()) {
+                        totalLen = Long.parseLong(cl.trim());
+                    }
+                } catch (Exception ignored) {}
                 long downloaded = 0L;
                 byte[] buf = new byte[16384];
 
