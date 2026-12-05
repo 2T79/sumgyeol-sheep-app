@@ -40,7 +40,7 @@ public class SnoreMonitorService extends Service {
     private static final int NOTIF_ID = 20261;
     private static final int SAMPLE_RATE = 16000;
     private static final int FRAME_SIZE = 4000;        // 0.25s @ 16kHz
-    private static final int RING_SECONDS = 26;        // 26s pre-roll buffer (~832KB RAM)
+    private static final int RING_SECONDS = 50;        // v7: 50s pre-roll buffer (~1.6MB RAM) so 30s+ pauses keep full 8s pre-snore!
     private static final int RING_CAP = SAMPLE_RATE * RING_SECONDS;
     private static final int FFT_SIZE = 512;           // 31.25 Hz/bin @ 16kHz
 
@@ -90,8 +90,23 @@ public class SnoreMonitorService extends Service {
         boolean hfSpike;
         double quietAvgDb;
         double preSnoreDb;
+        int preSnorePeakDb;
         int pauseSec;
         long startedAt;
+    }
+
+    private static class PauseAnalysis {
+        final boolean hasSoftBreathing;
+        final int breathPeakCount;
+        final double pauseSpreadDb;
+        final double localFloorDb;
+
+        PauseAnalysis(boolean hasSoftBreathing, int breathPeakCount, double pauseSpreadDb, double localFloorDb) {
+            this.hasSoftBreathing = hasSoftBreathing;
+            this.breathPeakCount = breathPeakCount;
+            this.pauseSpreadDb = pauseSpreadDb;
+            this.localFloorDb = localFloorDb;
+        }
     }
 
     @Override
@@ -178,7 +193,7 @@ public class SnoreMonitorService extends Service {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (pm != null && wakeLock == null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SumgyeolSheep::AudioMonitor");
-                wakeLock.acquire(12L * 60L * 60L * 1000L); // up to 12 hours safety cap
+                wakeLock.acquire(12L * 60L * 60L * 1000L);
             }
         } catch (Exception ignored) {}
     }
@@ -200,8 +215,18 @@ public class SnoreMonitorService extends Service {
         return new int[]{-1, 0};
     }
 
+    private static double computeFrameDb(short[] samples, int offset, int len) {
+        double sumSq = 0.0;
+        for (int i = offset; i < offset + len; i++) {
+            double norm = samples[i] / 32768.0;
+            sumSq += norm * norm;
+        }
+        double rms = Math.sqrt(sumSq / Math.max(1, len));
+        // v7: allow dB down to 10dB so true room silence is separated cleanly from soft breathing!
+        return Math.max(10.0, Math.min(92.0, 20.0 * Math.log10(Math.max(rms, 0.00008)) + 92.0));
+    }
+
     private void runAudioLoop() {
-        // Optional delay before enabling microphone
         if (delayMin > 0) {
             long waitUntil = System.currentTimeMillis() + delayMin * 60_000L;
             while (!stopRequested && System.currentTimeMillis() < waitUntil) {
@@ -237,12 +262,15 @@ public class SnoreMonitorService extends Service {
         int ringHead = 0;
         int ringFilled = 0;
 
-        // Calibration & true room noise floor (10th percentile of last 5 minutes)
+        // Calibration & true room noise floor (10th percentile of last 5 minutes, down to 12dB)
         List<Integer> calibDb = new ArrayList<>(20);
         List<Double> calibHf = new ArrayList<>(20);
-        int noiseFloor = 36;
-        double baselineHf = 8.0;
+        List<Double> calibBreath = new ArrayList<>(20);
+        int noiseFloor = 24;
+        double baselineHf = 6.0;
+        double baselineBreath = 10.0;
         Deque<Integer> floorSamples = new ArrayDeque<>(305);
+        Deque<Double> breathFloorSamples = new ArrayDeque<>(155);
         long chunkCount = 0;
 
         Deque<SnoreEvent> recentSnoreEvents = new ArrayDeque<>();
@@ -253,6 +281,7 @@ public class SnoreMonitorService extends Service {
         double quietDbSum = 0.0;
         int quietDbCount = 0;
         double preSilenceSnoreDb = 0.0;
+        int preSilenceSnorePeakDb = 0;
         int preSilenceSnoreCount = 0;
         int midSoundTicks = 0;
         int breathHfTicks = 0;
@@ -286,7 +315,6 @@ public class SnoreMonitorService extends Service {
             long now = System.currentTimeMillis();
             double dtSec = read / (double) SAMPLE_RATE;
 
-            // Update battery snapshot every ~30 seconds (120 chunks)
             if (chunkCount % 120 == 0) {
                 int[] bat = readBatteryState();
                 if (bat[0] >= 0) {
@@ -296,21 +324,16 @@ public class SnoreMonitorService extends Service {
                 }
             }
 
-            // 1. Push into 26s RAM ring buffer
+            // 1. Push into 50s RAM ring buffer
             for (int i = 0; i < read; i++) {
                 ring[ringHead] = frame[i];
                 ringHead = (ringHead + 1) % RING_CAP;
             }
             ringFilled = Math.min(RING_CAP, ringFilled + read);
 
-            // 2. Stage-1 RMS dB calculation
-            double sumSq = 0.0;
-            for (int i = 0; i < read; i++) {
-                double norm = frame[i] / 32768.0;
-                sumSq += norm * norm;
-            }
-            double rms = Math.sqrt(sumSq / read);
-            int db = (int) Math.round(Math.max(22.0, Math.min(92.0, 20.0 * Math.log10(Math.max(rms, 0.0004)) + 92.0)));
+            // 2. Stage-1 RMS dB calculation (dynamic range down to 10dB)
+            double dbExact = computeFrameDb(frame, 0, read);
+            int db = (int) Math.round(dbExact);
             currentDb = db;
             if (db > maxDb) maxDb = db;
 
@@ -331,20 +354,25 @@ public class SnoreMonitorService extends Service {
                 calibDb.add(db);
                 double[] sp = computeBandEnergies(frame, read);
                 calibHf.add(sp[1]);
+                calibBreath.add(sp[3]);
                 if (calibDb.size() == 20) {
                     Integer[] sDb = calibDb.toArray(new Integer[0]);
                     Arrays.sort(sDb);
-                    noiseFloor = Math.max(24, Math.min(50, sDb[3]));
+                    noiseFloor = Math.max(12, Math.min(52, sDb[3]));
                     Double[] sHf = calibHf.toArray(new Double[0]);
                     Arrays.sort(sHf);
-                    baselineHf = Math.max(3.0, sHf[5]);
+                    baselineHf = Math.max(2.0, sHf[4]);
+                    Double[] sBr = calibBreath.toArray(new Double[0]);
+                    Arrays.sort(sBr);
+                    baselineBreath = Math.max(3.0, sBr[4]);
                     floorSamples.addLast(noiseFloor);
-                    liveStatusMsg = "바닥 소음 " + noiseFloor + "dB 보정 완료 · 정밀 무호흡 필터 ON";
+                    breathFloorSamples.addLast(baselineBreath);
+                    liveStatusMsg = "바닥 소음 " + noiseFloor + "dB 보정 완료 · v7 미세호흡 제외 필터 ON";
                 }
                 continue;
             }
 
-            // Rule 1: True Room Noise Floor (10th percentile over last 5 minutes)
+            // Rule 1: True Room Noise Floor (10th percentile over last 5 minutes, floor clamp lowered to 12dB)
             chunkCount++;
             if (chunkCount % 4 == 0) {
                 floorSamples.addLast(db);
@@ -353,13 +381,25 @@ public class SnoreMonitorService extends Service {
                     Integer[] arr = floorSamples.toArray(new Integer[0]);
                     Arrays.sort(arr);
                     int p10 = arr[Math.max(0, (int) (arr.length * 0.10))];
-                    noiseFloor = Math.max(24, Math.min(50, p10));
+                    noiseFloor = Math.max(12, Math.min(52, p10));
+                }
+            }
+
+            // Periodically refresh baseline breath-band energy during truly quiet moments
+            if (chunkCount % 8 == 0 && db <= noiseFloor + 2) {
+                double[] qSp = computeBandEnergies(frame, read);
+                breathFloorSamples.addLast(qSp[3]);
+                if (breathFloorSamples.size() > 150) breathFloorSamples.removeFirst();
+                if (breathFloorSamples.size() >= 8) {
+                    Double[] bArr = breathFloorSamples.toArray(new Double[0]);
+                    Arrays.sort(bArr);
+                    baselineBreath = Math.max(2.5, bArr[Math.max(0, (int) (bArr.length * 0.15))]);
                 }
             }
 
             int triggerDb = noiseFloor + sensitivityOffset;
 
-            // 4. Stage-2 Low-frequency snore check (only runs when loudness passes Stage-1)
+            // 4. Stage-2 Low-frequency snore check (v7: averaged across 3 sub-windows in 0.25s frame)
             boolean isSnoreFrame = false;
             double[] spec = null;
             if (db >= triggerDb) {
@@ -367,10 +407,10 @@ public class SnoreMonitorService extends Service {
                     bk[2] += 1;
                 }
                 spec = computeBandEnergies(frame, read);
-                isSnoreFrame = (spec[0] >= 0.24) || (db >= triggerDb + 7);
+                isSnoreFrame = (spec[0] >= 0.23) || (db >= triggerDb + 7);
             }
 
-            // 5. Continuous snore time tracking (decoupled from 5-min clip sampling)
+            // 5. Continuous snore time tracking
             if (isSnoreFrame) {
                 totalSnoreSec += dtSec;
                 recentSnoreEvents.addLast(new SnoreEvent(now, db));
@@ -420,7 +460,7 @@ public class SnoreMonitorService extends Service {
                 continue;
             }
 
-            // 7. Track 2 (Priority): v6 Precision Apnea Detection (5 rules + Confidence %)
+            // 7. Track 2 (Priority): v7 Precision Apnea Detection with Soft-Breathing Exclusion & 50s Pre-Roll
             int minDropDb = apneaDropDb;
             int minSurgeDb = minDropDb >= 20 ? 22 : 18;
 
@@ -438,84 +478,114 @@ public class SnoreMonitorService extends Service {
                         boolean strongRecovery = (finalPeak >= gaspCandidate.preSnoreDb - 2) || gaspCandidate.hfSpike;
 
                         if (dropDb >= minDropDb && surgeDb >= minSurgeDb && strongRecovery && (now - lastApneaTs >= 45_000L)) {
-                            int conf = computeApneaConfidence(gaspCandidate.pauseSec, dropDb, surgeDb, gaspCandidate.hfSpike);
-                            short[] pre = readRingLast(ring, ringHead, ringFilled, 25);
-                            double actualPreSec = pre.length / (double) SAMPLE_RATE;
+                            // v7 CORE CHECK: Scan the actual recorded silence interval in the ring buffer for soft rhythmic breathing!
+                            int pauseOnlySec = Math.min(44, Math.max(8, gaspCandidate.pauseSec));
+                            short[] pauseSlice = readRingSliceEndingBefore(ring, ringHead, ringFilled, pauseOnlySec, 1);
+                            PauseAnalysis pa = analyzePauseForSoftBreathing(pauseSlice, noiseFloor, baselineBreath);
 
-                            isCapturing = true;
-                            captureType = "apnea";
-                            captureChunks.clear();
-                            if (pre.length > 0) captureChunks.add(pre);
-                            captureSamples = pre.length;
-                            captureTargetSamples = (int) Math.round((actualPreSec + 10.0) * SAMPLE_RATE);
-                            captureStartTs = now - (long) Math.round(actualPreSec * 1000.0);
-                            capturePeakDb = finalPeak;
-                            capturePauseSec = gaspCandidate.pauseSec;
-                            capturePauseEndSec = (int) Math.round(actualPreSec);
-                            capturePauseStartSec = Math.max(0, (int) Math.round(actualPreSec - gaspCandidate.pauseSec));
-                            capturePreSnoreDb = (int) Math.round(gaspCandidate.preSnoreDb);
-                            captureQuietAvgDb = (int) Math.round(gaspCandidate.quietAvgDb);
-                            captureGaspDb = finalPeak;
-                            captureDropDb = dropDb;
-                            captureApneaConfidence = conf;
-                            liveMood = "apnea";
-                            liveStatusMsg = "무호흡 의심 " + conf + "% 감지 (" + capturePauseSec + "초 정지) · 35초 저장 중";
+                            if (!pa.hasSoftBreathing) {
+                                int conf = computeApneaConfidence(
+                                        gaspCandidate.pauseSec,
+                                        dropDb,
+                                        surgeDb,
+                                        gaspCandidate.hfSpike,
+                                        pa.breathPeakCount,
+                                        pa.pauseSpreadDb,
+                                        gaspCandidate.preSnorePeakDb - noiseFloor,
+                                        finalPeak >= gaspCandidate.preSnoreDb
+                                );
+
+                                // v7: Grab 8s of pre-pause snoring + entire pause (up to 48s pre-roll) + 10s after gasp!
+                                int desiredPreSec = Math.min(48, gaspCandidate.pauseSec + 8);
+                                short[] pre = readRingLast(ring, ringHead, ringFilled, desiredPreSec);
+                                double actualPreSec = pre.length / (double) SAMPLE_RATE;
+
+                                isCapturing = true;
+                                captureType = "apnea";
+                                captureChunks.clear();
+                                if (pre.length > 0) captureChunks.add(pre);
+                                captureSamples = pre.length;
+                                captureTargetSamples = (int) Math.round((actualPreSec + 10.0) * SAMPLE_RATE);
+                                captureStartTs = now - (long) Math.round(actualPreSec * 1000.0);
+                                capturePeakDb = finalPeak;
+                                capturePauseSec = gaspCandidate.pauseSec;
+                                capturePauseEndSec = (int) Math.round(actualPreSec);
+                                capturePauseStartSec = Math.max(0, (int) Math.round(actualPreSec - gaspCandidate.pauseSec));
+                                capturePreSnoreDb = (int) Math.round(gaspCandidate.preSnoreDb);
+                                captureQuietAvgDb = (int) Math.round(Math.min(gaspCandidate.quietAvgDb, pa.localFloorDb + 1.5));
+                                captureGaspDb = finalPeak;
+                                captureDropDb = Math.max(dropDb, capturePreSnoreDb - captureQuietAvgDb);
+                                captureApneaConfidence = conf;
+                                liveMood = "apnea";
+                                liveStatusMsg = "무호흡 의심 " + conf + "% 감지 (" + capturePauseSec + "초 정지) · 앞뒤 맥락 저장 중";
+                            }
                         }
                         // Reset silence state
                         quietStreakSec = 0; quietDbSum = 0; quietDbCount = 0;
-                        preSilenceSnoreDb = 0; preSilenceSnoreCount = 0;
+                        preSilenceSnoreDb = 0; preSilenceSnorePeakDb = 0; preSilenceSnoreCount = 0;
                         midSoundTicks = 0; breathHfTicks = 0; gaspCandidate = null;
                         if (isCapturing) continue;
                     }
                 } else if (now - gaspCandidate.startedAt > 750) {
                     quietStreakSec = 0; quietDbSum = 0; quietDbCount = 0;
-                    preSilenceSnoreDb = 0; preSilenceSnoreCount = 0;
+                    preSilenceSnoreDb = 0; preSilenceSnorePeakDb = 0; preSilenceSnoreCount = 0;
                     midSoundTicks = 0; breathHfTicks = 0; gaspCandidate = null;
                 }
             } else {
                 boolean isTrueSilence = (db <= noiseFloor + 3);
                 if (isTrueSilence) {
                     if (quietStreakSec == 0.0) {
-                        long cut35 = now - 35_000L;
+                        // v7: Require clear snoring IMMEDIATELY before silence (within 15s, or strong within 25s + recent 10s)
+                        long cut15 = now - 15_000L;
+                        long cut25 = now - 25_000L;
+                        long cut10 = now - 10_000L;
                         double sumPre = 0;
-                        int cntPre = 0;
+                        int cnt15 = 0, cnt25 = 0, cnt10 = 0;
+                        double peakPre = 0;
                         for (SnoreEvent ev : recentSnoreEvents) {
-                            if (ev.ts >= cut35) {
+                            if (ev.ts >= cut25) {
                                 sumPre += ev.db;
-                                cntPre++;
+                                cnt25++;
+                                if (ev.db > peakPre) peakPre = ev.db;
                             }
+                            if (ev.ts >= cut15) cnt15++;
+                            if (ev.ts >= cut10) cnt10++;
                         }
-                        if (cntPre >= 12) {
-                            preSilenceSnoreDb = sumPre / cntPre;
-                            preSilenceSnoreCount = cntPre;
+                        if ((cnt15 >= 8) || (cnt25 >= 12 && cnt10 >= 4)) {
+                            preSilenceSnoreDb = sumPre / Math.max(1, cnt25);
+                            preSilenceSnorePeakDb = (int) Math.round(peakPre);
+                            preSilenceSnoreCount = cnt25;
                         } else {
                             preSilenceSnoreDb = 0;
+                            preSilenceSnorePeakDb = 0;
                             preSilenceSnoreCount = 0;
                         }
                     }
 
-                    if (preSilenceSnoreCount >= 12) {
+                    if (preSilenceSnoreCount >= 8) {
                         if (quietStreakSec >= 2.0) {
                             double[] hfSp = computeBandEnergies(frame, read);
-                            if (hfSp[1] > Math.max(baselineHf * 2.1, baselineHf + 7.0)) {
+                            boolean softBreathBand = hfSp[3] > Math.max(baselineBreath * 2.3, baselineBreath + 8.0);
+                            boolean softHfExhale = hfSp[1] > Math.max(baselineHf * 2.1, baselineHf + 6.0);
+                            if (softHfExhale || softBreathBand) {
                                 breathHfTicks++;
                             } else {
                                 breathHfTicks = 0;
                             }
                             if (breathHfTicks >= 2) {
                                 quietStreakSec = 0; quietDbSum = 0; quietDbCount = 0;
-                                preSilenceSnoreDb = 0; preSilenceSnoreCount = 0;
+                                preSilenceSnoreDb = 0; preSilenceSnorePeakDb = 0; preSilenceSnoreCount = 0;
                                 midSoundTicks = 0; breathHfTicks = 0;
                             }
                         }
-                        if (preSilenceSnoreCount >= 12) {
+                        if (preSilenceSnoreCount >= 8) {
                             quietStreakSec += dtSec;
-                            quietDbSum += db;
+                            quietDbSum += dbExact;
                             quietDbCount++;
                             midSoundTicks = 0;
-                            if (quietStreakSec > 45.0) {
+                            if (quietStreakSec > 42.0) {
                                 quietStreakSec = 0; quietDbSum = 0; quietDbCount = 0;
-                                preSilenceSnoreDb = 0; preSilenceSnoreCount = 0;
+                                preSilenceSnoreDb = 0; preSilenceSnorePeakDb = 0; preSilenceSnoreCount = 0;
                             }
                         }
                     }
@@ -525,8 +595,8 @@ public class SnoreMonitorService extends Service {
                     double surgeNow = db - quietAvg;
 
                     if (quietStreakSec >= apneaMinPauseSec
-                            && quietStreakSec <= 45.0
-                            && preSilenceSnoreCount >= 12
+                            && quietStreakSec <= 42.0
+                            && preSilenceSnoreCount >= 8
                             && dropSoFar >= minDropDb
                             && surgeNow >= minSurgeDb
                             && (now - lastApneaTs >= 45_000L)) {
@@ -537,6 +607,7 @@ public class SnoreMonitorService extends Service {
                         gc.hfSpike = (spec[2] >= 0.14 || spec[1] >= baselineHf * 2.2);
                         gc.quietAvgDb = quietAvg;
                         gc.preSnoreDb = preSilenceSnoreDb;
+                        gc.preSnorePeakDb = preSilenceSnorePeakDb;
                         gc.pauseSec = (int) Math.round(quietStreakSec);
                         gc.startedAt = now;
                         gaspCandidate = gc;
@@ -544,7 +615,7 @@ public class SnoreMonitorService extends Service {
                         midSoundTicks++;
                         if (midSoundTicks >= 2 || db >= triggerDb) {
                             quietStreakSec = 0; quietDbSum = 0; quietDbCount = 0;
-                            preSilenceSnoreDb = 0; preSilenceSnoreCount = 0;
+                            preSilenceSnoreDb = 0; preSilenceSnorePeakDb = 0; preSilenceSnoreCount = 0;
                             midSoundTicks = 0; breathHfTicks = 0;
                         }
                     }
@@ -587,7 +658,6 @@ public class SnoreMonitorService extends Service {
             }
         }
 
-        // Finalize any in-progress capture >= 3 seconds when stopped
         if (isCapturing && captureSamples >= SAMPLE_RATE * 3) {
             finalizeClip(
                     captureChunks, captureType, captureStartTs,
@@ -613,14 +683,15 @@ public class SnoreMonitorService extends Service {
         isRunning = false;
     }
 
+    // v7: Prioritize MIC (full low-end sensitivity & natural gain) over VOICE_RECOGNITION
     private AudioRecord createRecorder() {
         int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         );
         int bufSize = Math.max(minBuf * 2, FRAME_SIZE * 4);
         int[] sources = new int[]{
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION
         };
         for (int src : sources) {
             try {
@@ -654,71 +725,191 @@ public class SnoreMonitorService extends Service {
         return out;
     }
 
-    // Fast 512-point radix-2 FFT returning [lowRatio (90-550Hz), hfAvg (1200-4000Hz), hfRatio]
-    private static double[] computeBandEnergies(short[] frame, int len) {
-        if (len < FFT_SIZE) return new double[]{0, 0, 0};
-        double[] re = new double[FFT_SIZE];
-        double[] im = new double[FFT_SIZE];
-        int offset = (len - FFT_SIZE) / 2;
-        for (int i = 0; i < FFT_SIZE; i++) {
-            double hann = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * i / (FFT_SIZE - 1)));
-            re[i] = (frame[offset + i] / 32768.0) * hann;
-            im[i] = 0.0;
+    private static short[] readRingSliceEndingBefore(short[] ring, int head, int filled, int durationSec, int endBeforeSec) {
+        int endOffsetSamples = endBeforeSec * SAMPLE_RATE;
+        int durSamples = durationSec * SAMPLE_RATE;
+        int available = filled - endOffsetSamples;
+        if (available <= SAMPLE_RATE * 4) return new short[0];
+        int n = Math.min(available, durSamples);
+        int endIdx = (head - endOffsetSamples + RING_CAP) % RING_CAP;
+        int startIdx = (endIdx - n + RING_CAP) % RING_CAP;
+        short[] out = new short[n];
+        if (startIdx + n <= RING_CAP) {
+            System.arraycopy(ring, startIdx, out, 0, n);
+        } else {
+            int firstPart = RING_CAP - startIdx;
+            System.arraycopy(ring, startIdx, out, 0, firstPart);
+            System.arraycopy(ring, 0, out, firstPart, n - firstPart);
         }
-        // Bit-reversal permutation
-        int j = 0;
-        for (int i = 1; i < FFT_SIZE; i++) {
-            int bit = FFT_SIZE >> 1;
-            while ((j & bit) != 0) {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            if (i < j) {
-                double tr = re[i]; re[i] = re[j]; re[j] = tr;
+        return out;
+    }
+
+    /**
+     * v7 Soft-Breathing Detector inside candidate silence pause.
+     * Detects quiet rhythmic inhale/exhale humps (+3.5dB above pause local floor)
+     * or sustained 150~1500Hz soft breathing energy so normal quiet breathing is NOT flagged as apnea.
+     */
+    private static PauseAnalysis analyzePauseForSoftBreathing(short[] pauseSamples, int noiseFloor, double baselineBreath) {
+        int trim = SAMPLE_RATE * 3 / 4; // trim 0.75s at each edge
+        if (pauseSamples == null || pauseSamples.length < trim * 2 + FRAME_SIZE * 8) {
+            return new PauseAnalysis(false, 0, 2.0, noiseFloor);
+        }
+        int start = trim;
+        int usableLen = pauseSamples.length - trim * 2;
+        int subCount = usableLen / FRAME_SIZE;
+        if (subCount < 8) {
+            return new PauseAnalysis(false, 0, 2.0, noiseFloor);
+        }
+
+        double[] dbs = new double[subCount];
+        int elevatedBreathFrames = 0;
+        short[] tmpFrame = new short[FRAME_SIZE];
+        for (int i = 0; i < subCount; i++) {
+            int off = start + i * FRAME_SIZE;
+            dbs[i] = computeFrameDb(pauseSamples, off, FRAME_SIZE);
+            System.arraycopy(pauseSamples, off, tmpFrame, 0, FRAME_SIZE);
+            double[] sp = computeBandEnergies(tmpFrame, FRAME_SIZE);
+            if (sp[3] >= Math.max(baselineBreath * 2.0, baselineBreath + 6.5)) {
+                elevatedBreathFrames++;
             }
         }
-        for (int size = 2; size <= FFT_SIZE; size <<= 1) {
-            int half = size >> 1;
-            double angle = -2.0 * Math.PI / size;
-            double wStepR = Math.cos(angle);
-            double wStepI = Math.sin(angle);
-            for (int i = 0; i < FFT_SIZE; i += size) {
-                double wR = 1.0, wI = 0.0;
-                for (int k = 0; k < half; k++) {
-                    int idx1 = i + k;
-                    int idx2 = idx1 + half;
-                    double tR = wR * re[idx2] - wI * im[idx2];
-                    double tI = wR * im[idx2] + wI * re[idx2];
-                    re[idx2] = re[idx1] - tR;
-                    im[idx2] = im[idx1] - tI;
-                    re[idx1] += tR;
-                    im[idx1] += tI;
-                    double nextWR = wR * wStepR - wI * wStepI;
-                    wI = wR * wStepI + wI * wStepR;
-                    wR = nextWR;
+
+        double[] sorted = Arrays.copyOf(dbs, subCount);
+        Arrays.sort(sorted);
+        double localFloor = sorted[Math.max(0, (int) (subCount * 0.15))];
+        double p85 = sorted[Math.min(subCount - 1, (int) (subCount * 0.85))];
+        double spreadDb = Math.max(0.0, p85 - localFloor);
+
+        // Smooth with 2-frame moving average to ignore random 0.25s mic jitter
+        double[] smooth = new double[subCount];
+        smooth[0] = dbs[0];
+        for (int i = 1; i < subCount; i++) {
+            smooth[i] = 0.5 * (dbs[i - 1] + dbs[i]);
+        }
+
+        // Count distinct soft breathing humps >= localFloor + 3.5dB separated by >= 1.5s (6 frames)
+        int breathPeaks = 0;
+        int lastPeakIdx = -10;
+        double peakThresh = localFloor + 3.5;
+        for (int i = 1; i < subCount - 1; i++) {
+            if (smooth[i] >= peakThresh && smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1]) {
+                if (i - lastPeakIdx >= 6) {
+                    breathPeaks++;
+                    lastPeakIdx = i;
                 }
             }
         }
 
-        // Bin width = 16000 / 512 = 31.25 Hz -> 90~550Hz = bins 3..18; 1200~4000Hz = bins 38..128
-        double lowE = 0.0, hfE = 0.0, totalE = 1e-6;
-        int halfN = FFT_SIZE / 2;
-        for (int i = 1; i < halfN; i++) {
-            double mag = Math.sqrt(re[i] * re[i] + im[i] * im[i]) * 255.0;
-            totalE += mag;
-            if (i >= 3 && i <= 18) lowE += mag;
-            if (i >= 38 && i <= 128) hfE += mag;
-        }
-        return new double[]{lowE / totalE, hfE / 91.0, hfE / totalE};
+        double elevatedBreathRatio = elevatedBreathFrames / (double) subCount;
+        boolean hasSoftBreathing = (breathPeaks >= 2) || (elevatedBreathRatio >= 0.35);
+        return new PauseAnalysis(hasSoftBreathing, breathPeaks, spreadDb, localFloor);
     }
 
-    public static int computeApneaConfidence(int pauseSec, int dropDb, int surgeDb, boolean hfSpike) {
-        double pScore = Math.min(35.0, Math.max(8.0, 15.0 + Math.max(0, pauseSec - 10) * 2.0));
-        double dScore = Math.min(35.0, Math.max(8.0, 15.0 + Math.max(0, dropDb - 15) * 1.35));
-        double sScore = Math.min(22.0, Math.max(6.0, 10.0 + Math.max(0, surgeDb - 18) * 1.2));
-        double hBonus = hfSpike ? 7.0 : 0.0;
-        return (int) Math.round(Math.max(50.0, Math.min(99.0, pScore + dScore + sScore + hBonus)));
+    // v7: 3-window averaged 512-pt FFT returning [lowRatio(90-550Hz), hfAvg(1200-4000Hz), hfRatio, breathBandAvg(150-1500Hz)]
+    private static double[] computeBandEnergies(short[] frame, int len) {
+        if (len < FFT_SIZE) return new double[]{0, 0, 0, 0};
+        int[] offsets;
+        if (len >= FFT_SIZE * 4) {
+            offsets = new int[]{0, (len - FFT_SIZE) / 2, len - FFT_SIZE};
+        } else {
+            offsets = new int[]{(len - FFT_SIZE) / 2};
+        }
+
+        double sumLowR = 0.0, sumHfAvg = 0.0, sumHfR = 0.0, sumBreathAvg = 0.0;
+        double[] re = new double[FFT_SIZE];
+        double[] im = new double[FFT_SIZE];
+
+        for (int offset : offsets) {
+            for (int i = 0; i < FFT_SIZE; i++) {
+                double hann = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * i / (FFT_SIZE - 1)));
+                re[i] = (frame[offset + i] / 32768.0) * hann;
+                im[i] = 0.0;
+            }
+            int j = 0;
+            for (int i = 1; i < FFT_SIZE; i++) {
+                int bit = FFT_SIZE >> 1;
+                while ((j & bit) != 0) {
+                    j ^= bit;
+                    bit >>= 1;
+                }
+                j ^= bit;
+                if (i < j) {
+                    double tr = re[i]; re[i] = re[j]; re[j] = tr;
+                }
+            }
+            for (int size = 2; size <= FFT_SIZE; size <<= 1) {
+                int half = size >> 1;
+                double angle = -2.0 * Math.PI / size;
+                double wStepR = Math.cos(angle);
+                double wStepI = Math.sin(angle);
+                for (int i = 0; i < FFT_SIZE; i += size) {
+                    double wR = 1.0, wI = 0.0;
+                    for (int k = 0; k < half; k++) {
+                        int idx1 = i + k;
+                        int idx2 = idx1 + half;
+                        double tR = wR * re[idx2] - wI * im[idx2];
+                        double tI = wR * im[idx2] + wI * re[idx2];
+                        re[idx2] = re[idx1] - tR;
+                        im[idx2] = im[idx1] - tI;
+                        re[idx1] += tR;
+                        im[idx1] += tI;
+                        double nextWR = wR * wStepR - wI * wStepI;
+                        wI = wR * wStepI + wI * wStepR;
+                        wR = nextWR;
+                    }
+                }
+            }
+
+            // Bin width = 31.25 Hz -> 90~550Hz: bins 3..18; 150~1500Hz (breath band): bins 5..48; 1200~4000Hz: bins 38..128
+            double lowE = 0.0, hfE = 0.0, breathE = 0.0, totalE = 1e-6;
+            int halfN = FFT_SIZE / 2;
+            for (int i = 1; i < halfN; i++) {
+                double mag = Math.sqrt(re[i] * re[i] + im[i] * im[i]) * 255.0;
+                totalE += mag;
+                if (i >= 3 && i <= 18) lowE += mag;
+                if (i >= 5 && i <= 48) breathE += mag;
+                if (i >= 38 && i <= 128) hfE += mag;
+            }
+            sumLowR += (lowE / totalE);
+            sumHfAvg += (hfE / 91.0);
+            sumHfR += (hfE / totalE);
+            sumBreathAvg += (breathE / 44.0);
+        }
+
+        double inv = 1.0 / offsets.length;
+        return new double[]{sumLowR * inv, sumHfAvg * inv, sumHfR * inv, sumBreathAvg * inv};
+    }
+
+    /**
+     * v7 Apnea Confidence % (50% ~ 99%):
+     * Prioritizes crisp "loud snoring -> abrupt flat silence -> explosive recovery gasp" patterns
+     * rather than giving artificially high scores just for long quiet duration.
+     */
+    public static int computeApneaConfidence(
+            int pauseSec, int dropDb, int surgeDb, boolean hfSpike,
+            int breathPeakCount, double pauseSpreadDb, int preSnoreMarginDb, boolean gaspExceedsPre
+    ) {
+        // 1. Pre-snore cutoff & sharp drop (0 ~ 35 pts)
+        double dropScore = Math.min(28.0, Math.max(8.0, 12.0 + Math.max(0, dropDb - 15) * 1.15));
+        double preStrengthBonus = Math.min(7.0, Math.max(0.0, (preSnoreMarginDb - 12) * 0.5));
+
+        // 2. Silence purity / flatness inside pause (0 ~ 25 pts)
+        double flatScore = Math.max(8.0, Math.min(25.0, 25.0 - Math.max(0.0, pauseSpreadDb - 1.8) * 3.5));
+        if (breathPeakCount > 0) flatScore -= (breathPeakCount * 6.0);
+        flatScore = Math.max(4.0, flatScore);
+
+        // 3. Explosive recovery gasp & resumption (0 ~ 28 pts)
+        double surgeScore = Math.min(18.0, Math.max(6.0, 8.0 + Math.max(0, surgeDb - 18) * 0.85));
+        double gaspBonus = (gaspExceedsPre ? 5.0 : 0.0) + (hfSpike ? 5.0 : 0.0);
+
+        // 4. Pause duration sweet spot (0 ~ 12 pts) — 12~26s is classic apnea; 30s+ doesn't inflate score artificially
+        double durScore;
+        if (pauseSec < 12) durScore = 7.5;
+        else if (pauseSec <= 26) durScore = 9.0 + Math.min(3.0, (pauseSec - 12) * 0.25);
+        else durScore = 8.0;
+
+        double total = dropScore + preStrengthBonus + flatScore + surgeScore + gaspBonus + durScore;
+        return (int) Math.round(Math.max(50.0, Math.min(99.0, total)));
     }
 
     private void finalizeClip(

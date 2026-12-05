@@ -1,10 +1,10 @@
-const CACHE_NAME = 'sumgyeol-sheep-v6';
+const CACHE_NAME = 'sumgyeol-sheep-v8';
 const ASSETS = [
   '/',
   '/index.html',
-  '/styles.css?v=6',
-  '/app.js?v=6',
-  '/pcm-processor.js?v=6',
+  '/styles.css?v=8',
+  '/app.js?v=8',
+  '/pcm-processor.js?v=8',
   '/manifest.json',
   '/icon.svg'
 ];

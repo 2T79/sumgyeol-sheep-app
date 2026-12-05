@@ -964,3 +964,53 @@ input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(0.85); }
   line-height: 1.5;
   margin-top: 10px;
 }
+
+
+/* v8 Enhancements: In-App Update Banner & Progress Bar */
+.update-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 18px 10px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  background: linear-gradient(135deg, rgba(124, 224, 195, 0.16), rgba(154, 168, 255, 0.16));
+  border: 1px solid rgba(124, 224, 195, 0.42);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
+}
+.update-banner.show {
+  display: flex;
+}
+.update-notes-box {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  margin: 10px 0;
+  white-space: pre-line;
+}
+.update-progress-wrap {
+  display: none;
+  margin-top: 10px;
+}
+.update-progress-wrap.show {
+  display: block;
+}
+.update-progress-track {
+  height: 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin: 6px 0 4px;
+}
+.update-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), var(--mint));
+  transition: width 0.25s ease;
+}

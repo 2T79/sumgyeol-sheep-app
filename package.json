@@ -1,7 +1,7 @@
 {
   "name": "sumgyeol-sheep-app",
-  "version": "6.0.0",
-  "description": "숨결 - 포근한 양 수면·코골이·무호흡 저전력 안드로이드 앱",
+  "version": "8.0.0",
+  "description": "숨결 - 포근한 양 수면·코골이·무호흡 저전력 안드로이드 앱 (v8 인앱 자동 업데이트)",
   "private": true,
   "scripts": {
     "setup:android": "npx cap add android && node scripts/apply-native.js && npx cap sync android",

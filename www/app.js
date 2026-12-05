@@ -35,13 +35,29 @@
     return null;
   }
 
-  // Compute Apnea Suspected Probability / Accuracy % (50% ~ 99%)
-  function computeApneaConfidence({ pauseSec = 10, dropDb = 15, surgeDb = 18, hfSpike = false }) {
-    const pScore = Math.min(35, Math.max(8, 15 + Math.max(0, pauseSec - 10) * 2.0));
-    const dScore = Math.min(35, Math.max(8, 15 + Math.max(0, dropDb - 15) * 1.35));
-    const sScore = Math.min(22, Math.max(6, 10 + Math.max(0, surgeDb - 18) * 1.2));
-    const hBonus = hfSpike ? 7 : 0;
-    return Math.round(Math.max(50, Math.min(99, pScore + dScore + sScore + hBonus)));
+  // v7 Compute Apnea Suspected Probability / Accuracy % (50% ~ 99%)
+  // Prioritizes crisp "loud snoring -> abrupt flat silence -> explosive gasp" patterns
+  function computeApneaConfidence({
+    pauseSec = 10,
+    dropDb = 15,
+    surgeDb = 18,
+    hfSpike = false,
+    breathPeakCount = 0,
+    pauseSpreadDb = 2.0,
+    preSnoreMarginDb = 20,
+    gaspExceedsPre = false
+  }) {
+    const dropScore = Math.min(28, Math.max(8, 12 + Math.max(0, dropDb - 15) * 1.15));
+    const preStrengthBonus = Math.min(7, Math.max(0, (preSnoreMarginDb - 12) * 0.5));
+    let flatScore = Math.max(8, Math.min(25, 25 - Math.max(0, pauseSpreadDb - 1.8) * 3.5));
+    if (breathPeakCount > 0) flatScore = Math.max(4, flatScore - breathPeakCount * 6);
+    const surgeScore = Math.min(18, Math.max(6, 8 + Math.max(0, surgeDb - 18) * 0.85));
+    const gaspBonus = (gaspExceedsPre ? 5 : 0) + (hfSpike ? 5 : 0);
+    let durScore = 7.5;
+    if (pauseSec >= 12 && pauseSec <= 26) durScore = 9 + Math.min(3, (pauseSec - 12) * 0.25);
+    else if (pauseSec > 26) durScore = 8;
+    const total = dropScore + preStrengthBonus + flatScore + surgeScore + gaspBonus + durScore;
+    return Math.round(Math.max(50, Math.min(99, total)));
   }
 
   function getApneaConfidence(clip) {
@@ -50,12 +66,18 @@
       return Math.round(Math.max(50, Math.min(99, clip.apneaConfidence)));
     }
     const pauseSec = Number(clip.pauseSec || 10);
-    const quiet = Number(clip.quietAvgDb || 34);
+    const quiet = Number(clip.quietAvgDb || 24);
     const pre = Number(clip.preSnoreDb || (quiet + 18));
     const gasp = Number(clip.gaspDb || clip.peakDb || (quiet + 22));
     const dropDb = Number(clip.dropDb || Math.max(15, pre - quiet));
     const surgeDb = Math.max(18, gasp - quiet);
-    return computeApneaConfidence({ pauseSec, dropDb, surgeDb, hfSpike: !!clip.hfSpike });
+    return computeApneaConfidence({
+      pauseSec,
+      dropDb,
+      surgeDb,
+      hfSpike: !!clip.hfSpike,
+      gaspExceedsPre: gasp >= pre
+    });
   }
 
   // Sort clips:
@@ -90,7 +112,7 @@
   const DB_NAME = 'SumgyeolAudioDB';
   const DB_STORE = 'clips';
   const PCM_RATE = 16000;
-  const RING_SECONDS = 26; // 26s @ 16kHz Int16 = ~832KB RAM (25s pre-roll for apnea + safety margin)
+  const RING_SECONDS = 50; // v7: 50s @ 16kHz Int16 = ~1.6MB RAM (preserves 8s pre-snore even for 30s+ pauses)
 
   const DEFAULT_TAGS = [
     { id: 'rem_dilator', category: 'remedy', name: '비강확장기', emoji: '👃', custom: false },
@@ -850,6 +872,44 @@
       return out;
     },
 
+    analyzeWebPauseForSoftBreathing(pauseSec) {
+      const slice = this.readRingLast(Math.min(45, Math.max(8, pauseSec) + 1));
+      const trim = Math.floor(PCM_RATE * 0.75);
+      const step = 4000;
+      if (slice.length < trim * 2 + step * 8) {
+        return { hasSoftBreathing: false, breathPeakCount: 0, pauseSpreadDb: 2.0 };
+      }
+      const usable = slice.length - trim * 2 - PCM_RATE; // exclude last 1s gasp
+      const subCount = Math.floor(usable / step);
+      if (subCount < 8) return { hasSoftBreathing: false, breathPeakCount: 0, pauseSpreadDb: 2.0 };
+      const dbs = [];
+      for (let i = 0; i < subCount; i++) {
+        const off = trim + i * step;
+        let sq = 0;
+        for (let k = off; k < off + step; k++) {
+          const n = slice[k] / 32768;
+          sq += n * n;
+        }
+        const r = Math.sqrt(sq / step);
+        dbs.push(Math.max(10, Math.min(92, 20 * Math.log10(Math.max(r, 0.00008)) + 92)));
+      }
+      const sorted = [...dbs].sort((a, b) => a - b);
+      const localFloor = sorted[Math.floor(subCount * 0.15)];
+      const p85 = sorted[Math.min(subCount - 1, Math.floor(subCount * 0.85))];
+      const smooth = dbs.map((v, i) => (i === 0 ? v : 0.5 * (dbs[i - 1] + v)));
+      let peaks = 0;
+      let lastIdx = -10;
+      for (let i = 1; i < subCount - 1; i++) {
+        if (smooth[i] >= localFloor + 3.5 && smooth[i] >= smooth[i - 1] && smooth[i] >= smooth[i + 1]) {
+          if (i - lastIdx >= 6) {
+            peaks++;
+            lastIdx = i;
+          }
+        }
+      }
+      return { hasSoftBreathing: peaks >= 2, breathPeakCount: peaks, pauseSpreadDb: Math.max(0, p85 - localFloor) };
+    },
+
     async start(tags, delayMin, memo) {
       this.active = true;
       this.selectedTags = [...tags];
@@ -1008,7 +1068,7 @@
           if (st.mood && st.mood !== this._lastNativeMood) {
             this._lastNativeMood = st.mood;
             if (st.mood === 'apnea') {
-              this.setMood('apnea', '무호흡 의심 구간 감지됨', '앞뒤 35초 전체 맥락을 백그라운드에서 저장 중이에요');
+              this.setMood('apnea', '무호흡 의심 구간 감지됨', '앞뒤 전체 호흡 맥락을 백그라운드에서 저장 중이에요');
             } else if (st.mood === 'snoring') {
               this.setMood('snoring', '코골이 소리 감지 · 녹음 중 🫧', '저장 후 5분간 녹음 휴식(배터리 절약)');
             } else {
@@ -1128,7 +1188,7 @@
         let workletReady = false;
         if (this.audioCtx.audioWorklet && location.protocol.startsWith('http')) {
           try {
-            await this.audioCtx.audioWorklet.addModule('pcm-processor.js?v=5');
+            await this.audioCtx.audioWorklet.addModule('pcm-processor.js?v=8');
             this.workletNode = new AudioWorkletNode(this.audioCtx, 'pcm-16k-processor');
             this.workletNode.port.onmessage = (e) => {
               if (this.active && e.data) this.processPcmChunk(e.data);
@@ -1208,7 +1268,7 @@
         sumSq += norm * norm;
       }
       const rms = Math.sqrt(sumSq / pcmChunk.length);
-      const db = Math.max(22, Math.min(92, Math.round(20 * Math.log10(Math.max(rms, 0.0004)) + 92)));
+      const db = Math.max(10, Math.min(92, Math.round(20 * Math.log10(Math.max(rms, 0.00008)) + 92)));
 
       if (db > this.sessionMaxDb) this.sessionMaxDb = db;
 
@@ -1250,7 +1310,7 @@
         if (this.calibSamples.length === 20) {
           const sortedDb = [...this.calibSamples].sort((a, b) => a - b);
           const p10Db = sortedDb[Math.max(0, Math.floor(sortedDb.length * 0.15))];
-          this.baselineDb = Math.max(24, Math.min(50, Math.round(p10Db)));
+          this.baselineDb = Math.max(12, Math.min(52, Math.round(p10Db)));
           const sortedHf = [...this.calibHfSamples].sort((a, b) => a - b);
           this.baselineHf = Math.max(3, sortedHf[Math.floor(sortedHf.length * 0.25)] || 8);
           this.floorSamples = [this.baselineDb];
@@ -1270,7 +1330,7 @@
         if (this.floorSamples.length >= 10 && this.chunkCounter % 20 === 0) {
           const sorted = [...this.floorSamples].sort((a, b) => a - b);
           const p10 = sorted[Math.floor(sorted.length * 0.10)];
-          this.baselineDb = Math.max(24, Math.min(50, Math.round(p10)));
+          this.baselineDb = Math.max(12, Math.min(52, Math.round(p10)));
         }
       }
 
@@ -1364,24 +1424,31 @@
               strongRecovery &&
               now - this.lastApneaTs >= 45000
             ) {
-              const apneaConfidence = computeApneaConfidence({
-                pauseSec: gc.pauseSec,
-                dropDb,
-                surgeDb,
-                hfSpike: !!gc.hfSpike
-              });
-              const info = {
-                pauseSec: gc.pauseSec,
-                preSnoreDb: Math.round(gc.preSnoreDb),
-                quietAvgDb: Math.round(gc.quietAvgDb),
-                gaspDb: finalPeak,
-                dropDb,
-                apneaConfidence,
-                hfSpike: !!gc.hfSpike
-              };
-              resetSilenceState();
-              this.beginApneaCapture(finalPeak, info);
-              return;
+              const pa = this.analyzeWebPauseForSoftBreathing(gc.pauseSec);
+              if (!pa.hasSoftBreathing) {
+                const apneaConfidence = computeApneaConfidence({
+                  pauseSec: gc.pauseSec,
+                  dropDb,
+                  surgeDb,
+                  hfSpike: !!gc.hfSpike,
+                  breathPeakCount: pa.breathPeakCount,
+                  pauseSpreadDb: pa.pauseSpreadDb,
+                  preSnoreMarginDb: Math.round(gc.preSnoreDb - noiseFloor),
+                  gaspExceedsPre: finalPeak >= gc.preSnoreDb
+                });
+                const info = {
+                  pauseSec: gc.pauseSec,
+                  preSnoreDb: Math.round(gc.preSnoreDb),
+                  quietAvgDb: Math.round(gc.quietAvgDb),
+                  gaspDb: finalPeak,
+                  dropDb,
+                  apneaConfidence,
+                  hfSpike: !!gc.hfSpike
+                };
+                resetSilenceState();
+                this.beginApneaCapture(finalPeak, info);
+                return;
+              }
             }
             resetSilenceState();
           }
@@ -1520,7 +1587,7 @@
 
     beginApneaCapture(initialDb, info) {
       const detectedPauseSec = info.pauseSec;
-      const preSec = 25;
+      const preSec = Math.min(48, detectedPauseSec + 8);
       const postSec = 10;
       const preSamples = this.readRingLast(preSec);
       const actualPreSec = preSamples.length / PCM_RATE;
@@ -2683,10 +2750,14 @@
           ${filteredClips.length ? filteredClips.map((c) => {
             const barCount = (c.waveform && c.waveform.length) ? c.waveform.length : 32;
             const dur = Math.max(1, c.durationSec || 30);
-            const pStartRatio = c.type === 'apnea' && c.pauseEndSec > c.pauseStartSec
-              ? c.pauseStartSec / dur : 0.30;
-            const pEndRatio = c.type === 'apnea' && c.pauseEndSec > c.pauseStartSec
-              ? c.pauseEndSec / dur : 0.71;
+            const hasPauseBounds = c.type === 'apnea'
+              && typeof c.pauseStartSec === 'number'
+              && typeof c.pauseEndSec === 'number'
+              && c.pauseEndSec > c.pauseStartSec;
+            const dispPauseEnd = hasPauseBounds ? c.pauseEndSec : Math.min(dur, c.pauseEndSec || Math.max(12, dur - 10));
+            const dispPauseStart = hasPauseBounds ? c.pauseStartSec : Math.max(0, dispPauseEnd - (c.pauseSec || 10));
+            const pStartRatio = c.type === 'apnea' ? (dispPauseStart / dur) : 0.30;
+            const pEndRatio = c.type === 'apnea' ? (dispPauseEnd / dur) : 0.71;
 
             const waveBars = Array.from({ length: barCount }, (_, idx) => {
               const r = idx / barCount;
@@ -2712,7 +2783,7 @@
               ? `<br/>📉 음량 변화: <b>${c.preSnoreDb}dB → ${c.quietAvgDb}dB (-${c.dropDb || (c.preSnoreDb - c.quietAvgDb)}dB) → ${c.gaspDb || c.peakDb}dB</b>`
               : '';
             const apneaHint = c.type === 'apnea'
-              ? `<div class="apnea-legend-badge">🔴 ${c.pauseStartSec || 10}초~${c.pauseEndSec || 25}초 호흡 정지(${c.pauseSec}초) → 헐떡임${dbFlow}
+              ? `<div class="apnea-legend-badge">🔴 ${dispPauseStart}초~${dispPauseEnd}초 호흡 정지(${c.pauseSec}초) → 헐떡임${dbFlow}
                    <div class="apnea-conf-bar-track"><div class="apnea-conf-bar-fill" style="width:${apPct}%;"></div></div>
                  </div>`
               : '';
@@ -3090,6 +3161,9 @@
     const np = getNativeSnorePlugin();
     const batRow = document.getElementById('nativeBatteryExemptRow');
     if (batRow) batRow.style.display = np ? 'flex' : 'none';
+    const updCard = document.getElementById('nativeUpdateCard');
+    if (updCard) updCard.style.display = np ? 'block' : 'none';
+    if (np) AppUpdater.loadInstalledVersion();
     let stats = await ClipStore.getStats();
     if (np && np.getStorageStats) {
       const ns = await withTimeout(np.getStorageStats(), 1200, null);
@@ -3663,6 +3737,152 @@
     };
   }
 
+  // =========================================================
+  // 15. v8 IN-APP UPDATER (GITHUB RELEASES)
+  // =========================================================
+  const AppUpdater = {
+    repo: '2T79/sumgyeol-sheep-app',
+    installed: null,
+    latestInfo: null,
+    pollTimer: null,
+    checking: false,
+
+    async loadInstalledVersion() {
+      const np = getNativeSnorePlugin();
+      if (!np || !np.getAppVersion) return null;
+      const info = await withTimeout(np.getAppVersion(), 1500, null);
+      if (info) {
+        this.installed = info;
+        setText('installedVersionLabel', `현재 설치 버전: v${info.versionName} (빌드 ${info.versionCode})`);
+      }
+      return info;
+    },
+
+    async check(silent = false) {
+      const np = getNativeSnorePlugin();
+      if (!np || !np.checkAppUpdate || this.checking) return;
+      this.checking = true;
+      if (!silent) {
+        setText('updateStatusLabel', 'GitHub Releases에서 최신 버전을 확인하고 있어요...');
+      }
+      try {
+        await this.loadInstalledVersion();
+        const res = await withTimeout(np.checkAppUpdate({ repo: this.repo }), 15000, { ok: false, error: '응답 시간 초과' });
+        if (!res || !res.ok) {
+          if (!silent) {
+            const msg = (res && res.error) ? res.error : '업데이트 정보를 불러오지 못했어요.';
+            setText('updateStatusLabel', `⚠️ ${msg}`);
+            showToast(msg);
+          }
+          return;
+        }
+
+        if (res.hasUpdate && res.apkUrl) {
+          this.latestInfo = res;
+          setText('appUpdateBannerTitle', `✨ 새 버전 v${res.latestVersionName} 업데이트 가능!`);
+          setText('appUpdateBannerSub', '기존 기록과 녹음 파일을 유지한 채 바로 덮어쓰기 업데이트해요.');
+          const banner = document.getElementById('appUpdateBanner');
+          if (banner) banner.classList.add('show');
+
+          setText('updateStatusLabel', `🎉 새 버전 v${res.latestVersionName} (빌드 ${res.latestVersionCode})을 설치할 수 있어요!`);
+          const notes = (res.notes && res.notes.trim())
+            ? `📝 변경 사항:
+${res.notes.trim()}`
+            : `새 버전 v${res.latestVersionName}으로 업데이트합니다.
+기존 수면 기록과 녹음 파일은 그대로 유지돼요.`;
+          setText('updateNotesText', notes);
+          const availBox = document.getElementById('updateAvailableBox');
+          if (availBox) availBox.style.display = 'block';
+          if (!silent) showToast(`새 버전 v${res.latestVersionName}이 있어요!`);
+        } else {
+          this.latestInfo = null;
+          const banner = document.getElementById('appUpdateBanner');
+          if (banner) banner.classList.remove('show');
+          const availBox = document.getElementById('updateAvailableBox');
+          if (availBox) availBox.style.display = 'none';
+          setText('updateStatusLabel', `✅ 현재 최신 버전(v${res.currentVersionName || '8.0'})을 사용 중이에요.`);
+          if (!silent) showToast('이미 최신 버전이에요 ✨');
+        }
+      } finally {
+        this.checking = false;
+      }
+    },
+
+    async startDownload() {
+      const np = getNativeSnorePlugin();
+      if (!np || !np.downloadAndInstallUpdate) return;
+      if (!this.latestInfo || !this.latestInfo.apkUrl) {
+        await this.check(false);
+        if (!this.latestInfo || !this.latestInfo.apkUrl) return;
+      }
+
+      const res = await withTimeout(
+        np.downloadAndInstallUpdate({ apkUrl: this.latestInfo.apkUrl }),
+        5000,
+        { started: false, error: '업데이트 시작 실패' }
+      );
+
+      if (!res || !res.started) {
+        if (res && res.needsInstallPermission) {
+          setText('updateStatusLabel', '🔐 "이 출처 허용"을 켠 뒤 뒤로 돌아와 업데이트 버튼을 한 번 더 눌러주세요.');
+          showToast('이 출처 허용을 켠 뒤 다시 눌러주세요!');
+        } else {
+          const errMsg = (res && res.error) ? res.error : '업데이트를 시작하지 못했어요.';
+          setText('updateStatusLabel', `⚠️ ${errMsg}`);
+          showToast(errMsg);
+        }
+        return;
+      }
+
+      // Show settings screen progress bar so user sees download percentage clearly
+      const progWrap = document.getElementById('updateProgressWrap');
+      if (progWrap) progWrap.classList.add('show');
+      setText('updateProgressLabel', `v${this.latestInfo.latestVersionName} 다운로드 중...`);
+      setText('updateProgressPct', '0%');
+      const fill = document.getElementById('updateProgressFill');
+      if (fill) fill.style.width = '4%';
+      setText('bannerUpdateNowBtn', '⏳ 받는 중...');
+      showToast('새 버전을 다운로드하고 있어요...');
+
+      clearInterval(this.pollTimer);
+      this.pollTimer = setInterval(async () => {
+        const st = await withTimeout(np.getUpdateProgress(), 1200, null);
+        if (!st) return;
+        const pct = Math.max(0, Math.min(100, Number(st.progress || 0)));
+        setText('updateProgressPct', `${pct}%`);
+        if (fill) fill.style.width = `${Math.max(4, pct)}%`;
+
+        if (st.state === 'ready') {
+          clearInterval(this.pollTimer);
+          setText('updateProgressLabel', '다운로드 완료 · 설치 창을 열었어요!');
+          setText('bannerUpdateNowBtn', '⬇️ 설치 열기');
+          showToast('설치 창에서 [업데이트]를 눌러 완료하세요 🐑');
+        } else if (st.state === 'error') {
+          clearInterval(this.pollTimer);
+          setText('updateProgressLabel', `⚠️ 오류: ${st.error || '다운로드 실패'}`);
+          setText('bannerUpdateNowBtn', '⬇️ 다시 시도');
+          showToast(st.error || '다운로드에 실패했어요');
+        }
+      }, 450);
+    },
+
+    wire() {
+      const checkBtn = document.getElementById('checkUpdateBtn');
+      if (checkBtn) checkBtn.onclick = () => this.check(false);
+
+      const startBtn = document.getElementById('startAppUpdateBtn');
+      if (startBtn) startBtn.onclick = () => this.startDownload();
+
+      const bannerBtn = document.getElementById('bannerUpdateNowBtn');
+      if (bannerBtn) {
+        bannerBtn.onclick = () => {
+          switchTab('settings');
+          this.startDownload();
+        };
+      }
+    }
+  };
+
   function applyPlatformUI() {
     const np = getNativeSnorePlugin();
     const tip = document.getElementById('monitorIdleTip');
@@ -3673,7 +3893,7 @@
         tip.innerHTML = '📱 <b>안드로이드 네이티브 앱 모드</b><br/>측정 시작 후 <b>전원 버튼으로 화면을 완전히 끄고</b> 주무셔도 저전력 백그라운드로 밤새 안정적으로 녹음돼요!';
       }
       if (ver) {
-        ver.innerHTML = '숨결 Android 앱 <b>v6.0</b> · 백그라운드 마이크 서비스 & 무호흡 정확도(%) 정렬 적용됨';
+        ver.innerHTML = '숨결 Android 앱 <b>v8.0</b> · GitHub Releases 앱 내 원탭 업데이트 지원';
       }
     }
   }
@@ -3682,8 +3902,13 @@
   loadState();
   document.getElementById('brandSheepMini').innerHTML = renderMiniSheepBadge(20);
   wireEvents();
+  AppUpdater.wire();
   applyPlatformUI();
   renderMonitorScreen();
+  if (getNativeSnorePlugin()) {
+    AppUpdater.loadInstalledVersion();
+    setTimeout(() => AppUpdater.check(true), 2200);
+  }
 
   Monitor.syncIfNativeRunning().then((running) => {
     if (!running) checkUnfinishedDraft();

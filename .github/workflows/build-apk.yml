@@ -1,9 +1,12 @@
-name: Build Sumgyeol Android APK
+name: Build & Release Sumgyeol Android APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -24,10 +27,32 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Decode & verify fixed Android signing keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            KS_FILE="${RUNNER_TEMP}/sumgyeol-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KS_FILE"
+            keytool -list -keystore "$KS_FILE" -storepass "$KEYSTORE_PASSWORD" -alias sumgyeol > /dev/null
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$KS_FILE" >> "$GITHUB_OUTPUT"
+            echo "Fixed keystore verified! Building Signed Release APK."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::KEYSTORE_BASE64 / KEYSTORE_PASSWORD Secrets 미등록 상태 — Debug APK로 빌드합니다."
+          fi
+
       - name: Install npm dependencies
         run: npm install
 
-      - name: Add Android platform & apply native audio engine
+      - name: Add Android platform & apply v8 native engine + in-app updater
+        env:
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: sumgyeol
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -35,17 +60,75 @@ jobs:
           node scripts/apply-native.js
           npx cap sync android
 
-      - name: Build Android APK
+      - name: Build Signed Release APK
+        if: steps.keystore.outputs.signed == 'true'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Build Debug APK (fallback)
+        if: steps.keystore.outputs.signed != 'true'
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: Rename APK cleanly
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk sumgyeol-sheep-v6.apk
+      - name: Prepare APK & version.json for In-App Update
+        id: meta
+        run: |
+          BASE_VER=$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')")
+          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_NAME="${BASE_VER}.${GITHUB_RUN_NUMBER}"
+          TAG_NAME="v${VER_NAME}"
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+            IS_SIGNED="true"
+          else
+            APK_SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+            IS_SIGNED="false"
+          fi
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::APK not found at $APK_SRC"
+            exit 1
+          fi
+          keytool -printcert -jarfile "$APK_SRC" | head -n 10
+          cp "$APK_SRC" "sumgyeol-sheep-latest.apk"
+          cp "$APK_SRC" "sumgyeol-sheep-${TAG_NAME}.apk"
 
-      - name: Upload sumgyeol-sheep-v6.apk
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          PUB_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          export VER_CODE VER_NAME TAG_NAME IS_SIGNED COMMIT_MSG PUB_AT
+          node -e '
+            const fs = require("fs");
+            const repo = process.env.GITHUB_REPOSITORY;
+            const tag = process.env.TAG_NAME;
+            const info = {
+              versionCode: Number(process.env.VER_CODE),
+              versionName: process.env.VER_NAME,
+              apkUrl: `https://github.com/${repo}/releases/download/${tag}/sumgyeol-sheep-latest.apk`,
+              notes: process.env.COMMIT_MSG || `숨결 ${tag} 업데이트`,
+              publishedAt: process.env.PUB_AT,
+              signed: process.env.IS_SIGNED === "true"
+            };
+            fs.writeFileSync("version.json", JSON.stringify(info, null, 2));
+            console.log(fs.readFileSync("version.json", "utf8"));
+          '
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ver_name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release (In-App Update Feed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag_name }}"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG"             "sumgyeol-sheep-latest.apk"             "version.json"             --title "숨결 ${TAG}"             --notes "${COMMIT_MSG}"             --latest
+
+      - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sumgyeol-sheep-v6-apk
-          path: sumgyeol-sheep-v6.apk
+          name: sumgyeol-sheep-v8-apk
+          path: sumgyeol-sheep-v*.apk
